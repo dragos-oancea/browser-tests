@@ -177,6 +177,34 @@ const prepareWorkspace = async (source: string, directory: string) => {
   return { cwd, env: { ...env, GOWORK: path.join(directory, "go.work") }, webrtcPackage: modulePath };
 };
 
+// Server features that use APIs older dependencies lack. Each is compiled in with its Go
+// build tag only when the selected dependencies declare the symbol; otherwise the server
+// reports it as unsupported and the tests that need it are skipped.
+const buildFeatures = [
+  { tag: "flexfec_multiframe", pkg: "github.com/pion/interceptor/pkg/flexfec", declaration: /^func MultiFrame\(/m },
+];
+
+const detectBuildTags = async (cwd: string, env: NodeJS.ProcessEnv) => {
+  const tags: string[] = [];
+  for (const feature of buildFeatures) {
+    // -e reports a package missing from the build as an error field rather than failing:
+    // the feature is then simply unavailable.
+    const dir = await execute("go", ["list", "-e", "-f", "{{if not .Error}}{{.Dir}}{{end}}", feature.pkg],
+      { cwd, env, capture: true });
+    if (!dir) {
+      continue;
+    }
+    const files = (await readdir(dir)).filter(file => file.endsWith(".go") && !file.endsWith("_test.go"));
+    for (const file of files) {
+      if (feature.declaration.test(await readFile(path.join(dir, file), "utf8"))) {
+        tags.push(feature.tag);
+        break;
+      }
+    }
+  }
+  return tags;
+};
+
 const stop = async (child: ManagedChild) => {
   const pid = child.process.pid;
   if (!pid) {
@@ -266,14 +294,20 @@ try {
     buildDir = await realpath(buildDir);
     const { env, cwd, webrtcPackage } = await prepareWorkspace(source, buildDir);
     const executable = path.join(buildDir, process.platform === "win32" ? "server.exe" : "server");
+    const tags = await detectBuildTags(cwd, env);
     const api = await execute("go", ["doc", "-short", webrtcPackage], { env, cwd, capture: true });
-    const buildArgs = ["build", "-buildvcs=false", "-o", executable];
     if (/^func ConfigureOpusRED\(/m.test(api)) {
-      const tags = await execute("go", ["list", "-f", "{{join context.BuildTags \",\"}}", "."], { env, cwd, capture: true });
-      buildArgs.push("-tags", [tags, "pion_opus_red"].filter(Boolean).join(","));
+      tags.push("pion_opus_red");
       console.log("Pion Opus RED API detected; enabling RED test adapter");
     } else {
       console.log("Pion Opus RED API unavailable; RED tests can skip with a reason");
+    }
+    console.log(`Optional server features: ${tags.length ? tags.join(", ") : "none"}`);
+    const buildArgs = ["build", "-buildvcs=false", "-o", executable];
+    if (tags.length) {
+      // -tags replaces any tags set through GOFLAGS, so keep those.
+      const inherited = await execute("go", ["list", "-f", "{{join context.BuildTags \",\"}}", "."], { env, cwd, capture: true });
+      buildArgs.push("-tags", [inherited, ...tags].filter(Boolean).join(","));
     }
     await execute("go", [...buildArgs, "."], { env, cwd });
 

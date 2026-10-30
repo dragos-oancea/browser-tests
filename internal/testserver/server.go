@@ -21,6 +21,8 @@ import (
 )
 
 type behavior struct {
+	// api builds the peer's API when the behavior needs its own codecs or interceptors.
+	api     func(webrtc.SettingEngine) (*webrtc.API, error)
 	setup   func(*webrtc.PeerConnection) error
 	channel func(*webrtc.DataChannel)
 }
@@ -138,6 +140,11 @@ func (s *Server) create(res http.ResponseWriter, req *http.Request) {
 
 		return
 	}
+	if body.OpusRED && selected.api != nil {
+		http.Error(res, "opusRED cannot be combined with behavior "+body.Behavior, http.StatusBadRequest)
+
+		return
+	}
 	if body.CertificateCount < 0 || body.CertificateCount > 8 {
 		http.Error(res, "certificateCount must be between 0 and 8", http.StatusBadRequest)
 
@@ -172,7 +179,8 @@ func (s *Server) create(res http.ResponseWriter, req *http.Request) {
 	var pc *webrtc.PeerConnection
 	var err error
 	var observation *rtpRecorder
-	if body.OpusRED {
+	switch {
+	case body.OpusRED:
 		observation, err = newRTPRecorder(body.REDSource)
 		if err != nil {
 			http.Error(res, err.Error(), http.StatusBadRequest)
@@ -180,7 +188,15 @@ func (s *Server) create(res http.ResponseWriter, req *http.Request) {
 			return
 		}
 		pc, err = newOpusREDPeer(settings, body.Configuration, observation, redOptions)
-	} else {
+	case selected.api != nil:
+		var api *webrtc.API
+		if api, err = selected.api(settings); err != nil {
+			http.Error(res, err.Error(), http.StatusInternalServerError)
+
+			return
+		}
+		pc, err = api.NewPeerConnection(body.Configuration)
+	default:
 		pc, err = webrtc.NewAPI(webrtc.WithSettingEngine(settings)).NewPeerConnection(body.Configuration)
 	}
 	if err != nil {
